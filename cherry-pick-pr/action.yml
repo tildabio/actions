@@ -93,25 +93,27 @@ runs:
         # missing or unfilled line, or a Yes and a No together, do not.
         python3 "$GITHUB_ACTION_PATH/../merge-decision/decision.py" should-merge --target "$TARGET_BRANCH"
 
-    - name: Checkout repository
-      if: steps.check-decision.outputs.should_merge == 'true'
-      uses: actions/checkout@v4
-      with:
-        fetch-depth: 0
-        token: ${{ inputs.github-token }}
-
+    # Only the merge commit (with its parents) and the target's tip are fetched; see cherry-pick.sh. This was a
+    # full-history checkout plus carloscastrojumo/github-cherry-pick-action, which fetched every branch.
     - name: Cherry pick to target branch
       if: steps.check-decision.outputs.should_merge == 'true'
       id: cherry-pick
-      uses: carloscastrojumo/github-cherry-pick-action@v1.0.9
-      with:
-        token: ${{ inputs.github-token }}
-        committer: ${{ inputs.committer }}
-        author: ${{ inputs.author }}
-        branch: ${{ inputs.target-branch }}
-        cherry-pick-branch: ${{ inputs.cherry-pick-branch-prefix }}${{ github.event.pull_request.head.ref }}
-        body: ${{ inputs.cherry-pick-pr-body }}
-        labels: ${{ inputs.labels }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        REPO: ${{ github.repository }}
+        TARGET: ${{ inputs.target-branch }}
+        SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        PICK_BRANCH: ${{ inputs.cherry-pick-branch-prefix }}${{ github.event.pull_request.head.ref }}
+        AUTHOR: ${{ inputs.author }}
+        COMMITTER: ${{ inputs.committer }}
+        BODY: ${{ inputs.cherry-pick-pr-body }}
+        LABELS: ${{ inputs.labels }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        PR_TITLE: ${{ github.event.pull_request.title }}
+        PR_BODY: ${{ github.event.pull_request.body }}
+        PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+      run: '"$GITHUB_ACTION_PATH/cherry-pick.sh"'
 
     - name: Set output status
       id: set-status
