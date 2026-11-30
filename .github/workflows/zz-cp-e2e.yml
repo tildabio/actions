@@ -1,0 +1,29 @@
+name: cherry-pick-pr e2e (temporary test, branch ci-test/cp-base only)
+on:
+  pull_request:
+    types: [closed]
+    branches: [ci-test/cp-base]
+jobs:
+  pick:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mint token
+        id: t
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: 126391
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          owner: tildabio
+      - name: Cherry pick
+        id: cp
+        uses: tildabio/actions/cherry-pick-pr@ci-test/cp-base
+        with:
+          source-branch: ci-test/cp-base
+          target-branch: ci-test/cp-target
+          github-token: ${{ steps.t.outputs.token }}
+          pr-body: ${{ github.event.pull_request.body }}
+          labels: |
+            cherry-pick
+            e2e-test
+      - run: echo "status=${{ steps.cp.outputs.cherry-pick-status }} should=${{ steps.cp.outputs.should-cherry-pick }}"
