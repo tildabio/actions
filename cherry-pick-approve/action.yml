@@ -1,10 +1,15 @@
-name: 'Approve an identical cherry-pick'
-description: 'Approves a cherry-pick PR that is the same patch as the PR it was picked from, and sets it to merge when its checks pass'
+name: 'Approve a cherry-pick'
+description: 'Approves a cherry-pick PR that is the same patch as the PR it was picked from (or a checked, low-risk conflict resolution), and sets it to merge when its checks pass'
 author: 'Tilda Bio'
 
-# Runs in the workflow run that opened the cherry-pick PR, on cherry-pick-pr's outputs: it never acts on a PR found
-# by name or label. No model is involved. The token must belong to a different identity than the one that opened the
-# PR (GitHub refuses an author's own approval), e.g. a GitHub App used for nothing but this.
+# Two ways in, and it calls no model in either:
+#  - in the workflow run that opened the cherry-pick PR, on cherry-pick-pr's outputs (pr-number, head-sha, identical,
+#    and result/tier/verified for a resolved conflict);
+#  - for a cherry-pick somebody opened by hand: give only pr-number and source-branch, on pull_request_target. It
+#    finds the merged PR this one names (#N in its title, body or branch, or a "cherry picked from commit" trailer)
+#    and compares the two patches itself (match.sh).
+# The token must belong to a different identity than the one that opened the PR (GitHub refuses an author's own
+# approval), e.g. a GitHub App used for nothing but this.
 
 inputs:
   github-token:
@@ -14,11 +19,31 @@ inputs:
     description: 'cherry-pick-pr output pr-number'
     required: true
   head-sha:
-    description: 'cherry-pick-pr output head-sha'
-    required: true
+    description: 'cherry-pick-pr output head-sha (not with source-branch)'
+    required: false
+    default: ''
   identical:
-    description: 'cherry-pick-pr output identical; anything but true leaves the PR for a person'
-    required: true
+    description: 'cherry-pick-pr output identical (not with source-branch)'
+    required: false
+    default: ''
+  result:
+    description: 'cherry-pick-pr output result; with tier and verified, lets a resolved low-risk conflict be approved'
+    required: false
+    default: ''
+  tier:
+    description: 'cherry-pick-pr output tier'
+    required: false
+    default: ''
+  verified:
+    description: 'cherry-pick-pr output verified'
+    required: false
+    default: ''
+  source-branch:
+    description: >-
+      For a cherry-pick opened by hand: the branch the original PR was merged into (e.g. master). When set, head-sha
+      and identical are worked out from the pull request itself.
+    required: false
+    default: ''
   target-branch:
     description: 'Branch the cherry-pick PR must be going into'
     required: true
@@ -41,12 +66,24 @@ inputs:
 
 outputs:
   status:
-    description: 'skipped (not identical), dry-run, approved (auto-merge not enabled) or merging'
+    description: 'skipped (left for a person), dry-run, approved (auto-merge not enabled) or merging'
     value: ${{ steps.approve.outputs.status }}
 
 runs:
   using: 'composite'
   steps:
+    - name: Compare with the pull request it was picked from
+      if: inputs.source-branch != ''
+      id: match
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        REPO: ${{ inputs.repository }}
+        PR: ${{ inputs.pr-number }}
+        SOURCE: ${{ inputs.source-branch }}
+        TARGET: ${{ inputs.target-branch }}
+      run: '"$GITHUB_ACTION_PATH/match.sh"'
+
     - name: Approve
       id: approve
       shell: bash
@@ -54,8 +91,12 @@ runs:
         GH_TOKEN: ${{ inputs.github-token }}
         REPO: ${{ inputs.repository }}
         PR: ${{ inputs.pr-number }}
-        HEAD_SHA: ${{ inputs.head-sha }}
-        IDENTICAL: ${{ inputs.identical }}
+        HEAD_SHA: ${{ inputs.source-branch != '' && steps.match.outputs.head_sha || inputs.head-sha }}
+        IDENTICAL: ${{ inputs.source-branch != '' && steps.match.outputs.identical || inputs.identical }}
+        ORIGINAL: ${{ steps.match.outputs.original }}
+        RESULT: ${{ inputs.result }}
+        TIER: ${{ inputs.tier }}
+        VERIFIED: ${{ inputs.verified }}
         TARGET: ${{ inputs.target-branch }}
         AUTHOR: ${{ inputs.author }}
         METHOD: ${{ inputs.merge-method }}

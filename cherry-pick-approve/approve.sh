@@ -5,8 +5,15 @@ set -euo pipefail
 : "${GH_TOKEN:?}" "${REPO:?}" "${TARGET:?}"
 out() { echo "status=$1" >>"${GITHUB_OUTPUT:-/dev/null}"; echo "status: $1"; }
 
-if [[ ${IDENTICAL:-} != true || -z ${PR:-} || -z ${HEAD_SHA:-} ]]; then
-  echo "Not an identical cherry-pick: left for a person."
+if [[ ${IDENTICAL:-} == true ]]; then
+  why="this cherry-pick is the same patch as the pull request it was picked from${ORIGINAL:+ (#${ORIGINAL})}"
+elif [[ ${RESULT:-} == resolved && ${VERIFIED:-} == true && ${TIER:-} == low ]]; then
+  why="its conflicts are only in low-risk files, and their resolution passed a second, independent check"
+else
+  why=""
+fi
+if [[ -z $why || -z ${PR:-} || -z ${HEAD_SHA:-} ]]; then
+  echo "Not identical, and not a checked low-risk resolution: left for a person."
   out skipped
   exit 0
 fi
@@ -20,8 +27,11 @@ check state "$(jq -r .state <<<"$pr")" open
 check base "$(jq -r .base.ref <<<"$pr")" "$TARGET"
 check "head commit" "$(jq -r .head.sha <<<"$pr")" "$HEAD_SHA"
 check "head repository" "$(jq -r .head.repo.full_name <<<"$pr")" "$REPO"
-check "commit count" "$(jq -r .commits <<<"$pr")" 1
-[[ -z ${AUTHOR:-} ]] || check author "$(jq -r .user.login <<<"$pr")" "$AUTHOR"
+check draft "$(jq -r .draft <<<"$pr")" false
+if [[ -n ${AUTHOR:-} ]]; then
+  check author "$(jq -r .user.login <<<"$pr")" "$AUTHOR"
+  check "commit count" "$(jq -r .commits <<<"$pr")" 1
+fi
 
 if [[ ${DRY_RUN:-} == true ]]; then
   echo "Dry run: would approve #${PR} at ${HEAD_SHA}${METHOD:+ and enable auto-merge (${METHOD})}."
@@ -30,9 +40,9 @@ if [[ ${DRY_RUN:-} == true ]]; then
 fi
 
 # commit_id pins the approval to the commit that was compared.
-jq -n --arg sha "$HEAD_SHA" \
+jq -n --arg sha "$HEAD_SHA" --arg why "$why" \
   '{event: "APPROVE", commit_id: $sha,
-    body: "Approved automatically: this cherry-pick is the same patch as the pull request it was picked from. It merges when its required checks pass."}' |
+    body: "Approved automatically: \($why). It merges when its required checks pass."}' |
   gh api "repos/${REPO}/pulls/${PR}/reviews" --input - --silent
 echo "approved #${PR}"
 

@@ -23,6 +23,10 @@ case "$1 $2" in
   "api repos/o/r/pulls/7") cat "$GH_PR_JSON" ;;
   "api repos/o/r/pulls/7/reviews") cat >"$GH_LOG/review.json" ;;
   "pr merge") [[ -z ${GH_MERGE_FAILS:-} ]] ;;
+  "api repos/o/r/pulls/"*|"api repos/o/r/commits/"*)          # match.sh: canned answers by path
+    f="$GH_FIX/$(sed -e 's|repos/o/r/||' -e 's|?.*||' -e 's|/|_|g' <<<"$2")"
+    [[ -e $f ]] || exit 1
+    if [[ ${3:-} == --jq ]]; then jq -r "$4" "$f"; else cat "$f"; fi ;;
   *) echo "unexpected gh $*" >&2; exit 2 ;;
 esac
 STUB
@@ -52,7 +56,7 @@ pick() { # <case> -> runs cherry-pick.sh for master's tip, outputs in $tmp/<case
   GITHUB_OUTPUT="$tmp/$1.out" GH_TOKEN=x REPO=o/r TARGET=production SHA=$(git rev-parse HEAD) PR_NUMBER=5 \
     PICK_BRANCH="cherry-pick-$1" AUTHOR='Dev <dev@x>' COMMITTER='Bot <bot@x>' BODY='[x] cleanup branches' \
     LABELS=$'cherry-pick\nautomerge' PR_TITLE="t" PR_LABELS='["bug","production","cherry-pick-identical"]' \
-    ORIGIN_URL="file://$tmp/origin.git" RUNNER_TEMP="$tmp" bash "$here/cherry-pick-pr/cherry-pick.sh" >"$tmp/$1.log" 2>&1 ||
+    ORIGIN_URL="file://$tmp/origin.git" RUNNER_TEMP="$tmp" ${PICK_ENV:+env $PICK_ENV} bash "$here/cherry-pick-pr/cherry-pick.sh" >"$tmp/$1.log" 2>&1 ||
     { bad "$1: cherry-pick.sh failed"; cat "$tmp/$1.log"; }
 }
 val() { sed -n "s/^$2=//p" "$tmp/$1.out"; }
@@ -88,12 +92,97 @@ is "conflict: labels" "$(jq -c .labels "$GH_LOG/labels.json")" '["cherry-pick","
 has "conflict: body names the file" "$GH_LOG/pr.json" '- `a.txt`'
 is "conflict: source side taken" "$(git -C "$tmp/origin.git" show cherry-pick-conflict:a.txt | sed -n 2p)" TWO
 
+# 4. the same conflict with the resolver on: a stub model keeps both sides, and a second stub call approves
+cat >"$tmp/bin/fake-claude" <<'STUB'
+#!/usr/bin/env bash
+in=$(cat); echo "$in" >>"$CLAUDE_LOG"
+if [[ $in == *"Check each proposed resolution"* ]]; then
+  echo "{\"total_cost_usd\":0.02,\"structured_output\":{\"verdicts\":[{\"id\":0,\"ok\":${FAKE_OK:-true},\"reason\":\"loses two\"}]}}"
+else
+  echo '{"total_cost_usd":0.03,"structured_output":{"resolutions":[{"id":0,"resolved":"two and TWO\n","confident":true,"rationale":"keeps both edits"}]}}'
+fi
+STUB
+chmod +x "$tmp/bin/fake-claude"
+mkdir -p .github && echo '{"low": ["a.txt"], "high": ["b.txt"]}' >.github/cherry-pick-risk.json
+git add .github && git commit -qm rules && git push -q origin master:production-rules
+git -C "$tmp/origin.git" update-ref refs/heads/production "$(git -C "$tmp/origin.git" commit-tree -p production -m rules \
+  "$(git -C "$tmp/origin.git" rev-parse production^{tree})")"   # production keeps its tree; rules are read from it below
+git checkout -q HEAD~1 -- . 2>/dev/null; git reset -q --hard HEAD~1
+export CLAUDE_LOG="$tmp/claude.log"
+PICK_ENV="RESOLVE=true RESOLVE_LLM_CMD=fake-claude RISK_RULES=missing.json" pick resolved
+is "resolved: result" "$(val resolved result)" resolved
+is "resolved: verified, tier (no rules file: medium), cost" "$(val resolved verified)/$(val resolved tier)/$(val resolved cost_usd)" true/medium/0.05
+is "resolved: conflicts output" "$(val resolved conflicts)" '["a.txt"]'
+is "resolved: labels" "$(jq -c .labels "$GH_LOG/labels.json")" '["cherry-pick","automerge","bug","cherry-pick-resolved"]'
+has "resolved: body gives the rationale" "$GH_LOG/pr.json" '- `a.txt`: keeps both edits'
+is "resolved: the model's lines are what was pushed" "$(git -C "$tmp/origin.git" show cherry-pick-resolved:a.txt | sed -n 2p)" "two and TWO"
+is "resolved: nothing else in the file changed" "$(git -C "$tmp/origin.git" diff --stat production cherry-pick-resolved | tail -1 | tr -s ' ')" " 1 file changed, 1 insertion(+), 1 deletion(-)"
+is "resolved: one commit on production" "$(git -C "$tmp/origin.git" rev-list --count production..cherry-pick-resolved)" 1
+has "resolved: the model saw the three sides" "$CLAUDE_LOG" "<TARGET>"
+
+# 5. the check says no: back to the source side winning, and the PR says why
+PICK_ENV="RESOLVE=true RESOLVE_LLM_CMD=fake-claude FAKE_OK=false" pick rejected
+is "rejected: result" "$(val rejected result)/$(val rejected verified)" conflict/false
+is "rejected: source side taken" "$(git -C "$tmp/origin.git" show cherry-pick-rejected:a.txt | sed -n 2p)" TWO
+has "rejected: body says why" "$GH_LOG/pr.json" "Not resolved automatically: check rejected a.txt: loses two"
+is "rejected: labels" "$(jq -c .labels "$GH_LOG/labels.json")" '["cherry-pick","automerge","bug","cherry-pick-conflict"]'
+
+# 6. risk tier is read from the target branch's rules file
+git -C "$tmp/origin.git" update-ref refs/heads/production "$(git -C "$tmp/origin.git" commit-tree -p production -m rules \
+  "$(cd "$tmp/origin.git" && GIT_INDEX_FILE="$tmp/idx" git read-tree production && \
+     GIT_INDEX_FILE="$tmp/idx" git update-index --add --cacheinfo 100644,"$(git rev-parse production-rules:.github/cherry-pick-risk.json)",.github/cherry-pick-risk.json && \
+     GIT_INDEX_FILE="$tmp/idx" git write-tree)")"
+PICK_ENV="RESOLVE=true RESOLVE_LLM_CMD=fake-claude" pick tiered
+is "tiered: low from the target's rules" "$(val tiered result)/$(val tiered tier)" resolved/low
+
+# match.sh: a cherry-pick opened by hand, compared with the merged PR it names
+export GH_FIX="$tmp/fix"; mkdir -p "$GH_FIX"
+orig=$(git rev-parse HEAD~1)     # "pr 6": the merge commit that edits b.txt, clean but not identical on production
+first=$(git rev-parse HEAD~2)    # "pr 5": identical on production
+git checkout -q -b manual origin/production 2>/dev/null || git checkout -q -b manual production
+git fetch -q origin production && git reset -q --hard FETCH_HEAD
+git cherry-pick -x "$first" >/dev/null && git push -q origin manual
+mhead=$(git rev-parse HEAD)
+git checkout -q master
+fix() { cat >"$GH_FIX/$1"; }
+jq -n --arg h "$mhead" '{state: "open", draft: false, title: "pr 5 again", body: "picks #5 and mentions #6 and #999", commits: 1,
+  base: {ref: "production"}, head: {sha: $h, ref: "manual", repo: {full_name: "o/r"}}, user: {login: "dev"}}' | fix pulls_8
+jq -n --arg m "(cherry picked from commit $first)" '[{commit: {message: ("pr 5\n\n" + $m)}, parents: [{}]}]' | fix pulls_8_commits
+echo '[{"number": 5}]' | fix "commits_${first}_pulls"
+jq -n --arg s "$first" '{merged: true, base: {ref: "master"}, merge_commit_sha: $s}' | fix pulls_5
+jq -n --arg s "$orig" '{merged: true, base: {ref: "master"}, merge_commit_sha: $s}' | fix pulls_6
+match() { # <case> [VAR=value...]
+  local c=$1; shift
+  env GITHUB_OUTPUT="$tmp/$c.out" GH_TOKEN=x REPO=o/r PR=8 SOURCE=master TARGET=production RUNNER_TEMP="$tmp" \
+    ORIGIN_URL="file://$tmp/origin.git" "$@" bash "$here/cherry-pick-approve/match.sh" >"$tmp/$c.log" 2>&1 || bad "$c: match.sh failed: $(tail -2 "$tmp/$c.log")"
+}
+match m-ok
+is "match: identical to #5" "$(val m-ok identical)/$(val m-ok original)/$(val m-ok head_sha)" "true/5/$mhead"
+jq '.merged = false' "$GH_FIX/pulls_5" | fix pulls_5.tmp && mv "$GH_FIX/pulls_5.tmp" "$GH_FIX/pulls_5"
+match m-unmerged
+is "match: the original was never merged" "$(val m-unmerged identical)" false
+jq '.merged = true | .base.ref = "feature"' "$GH_FIX/pulls_5" | fix pulls_5.tmp && mv "$GH_FIX/pulls_5.tmp" "$GH_FIX/pulls_5"
+match m-elsewhere
+is "match: merged, but not into the source branch" "$(val m-elsewhere identical)" false
+jq '.merged = true | .base.ref = "master"' "$GH_FIX/pulls_5" | fix pulls_5.tmp && mv "$GH_FIX/pulls_5.tmp" "$GH_FIX/pulls_5"
+git checkout -q manual && echo extra >>new.txt && git commit -qam "and one more thing" && git push -q origin manual
+jq --arg h "$(git rev-parse HEAD)" '.head.sha = $h | .commits = 2' "$GH_FIX/pulls_8" | fix pulls_8.tmp && mv "$GH_FIX/pulls_8.tmp" "$GH_FIX/pulls_8"
+jq '. + [{commit: {message: "and one more thing"}, parents: [{}]}]' "$GH_FIX/pulls_8_commits" | fix c.tmp && mv "$GH_FIX/c.tmp" "$GH_FIX/pulls_8_commits"
+git checkout -q master
+match m-extra
+is "match: an extra commit on top is not identical" "$(val m-extra identical)" false
+jq '.title = "unrelated" | .body = null' "$GH_FIX/pulls_8" | fix pulls_8.tmp && mv "$GH_FIX/pulls_8.tmp" "$GH_FIX/pulls_8"
+echo '[{"commit": {"message": "x"}, "parents": [{}]}, {"commit": {"message": "y"}, "parents": [{}]}]' | fix pulls_8_commits
+match m-none
+is "match: names no pull request" "$(val m-none identical)" false
+has "match: says so" "$tmp/m-none.log" "names no pull request"
+
 # approve.sh
 sha=abc123
 pr_json() { jq -n --arg s "${1:-open}" --arg b "${2:-production}" --arg h "${3:-$sha}" --arg u "${4:-tilda-gitbot[bot]}" --argjson c "${5:-1}" \
-  '{state: $s, base: {ref: $b}, head: {sha: $h, repo: {full_name: "o/r"}}, user: {login: $u}, commits: $c}' >"$tmp/prj"; }
+  '{state: $s, draft: false, base: {ref: $b}, head: {sha: $h, repo: {full_name: "o/r"}}, user: {login: $u}, commits: $c}' >"$tmp/prj"; }
 approve() { # <case> [VAR=value...] -> exit code; status in $tmp/<case>.out
-  export GH_LOG="$tmp/$1" GH_PR_JSON="$tmp/prj"; mkdir -p "$GH_LOG"; : >"$GH_LOG/calls"; local c=$1; shift
+  export GH_LOG="$tmp/$1" GH_PR_JSON="$tmp/prj"; mkdir -p "$GH_LOG"; : >"$GH_LOG/calls"; local c=$1; shift; rm -f "$tmp/$c.out"
   env GITHUB_OUTPUT="$tmp/$c.out" GH_TOKEN=x REPO=o/r TARGET=production PR=7 HEAD_SHA=$sha IDENTICAL=true \
     AUTHOR='tilda-gitbot[bot]' METHOD=squash "$@" bash "$here/cherry-pick-approve/approve.sh" >"$tmp/$c.log" 2>&1
 }
@@ -107,6 +196,18 @@ has "approve: auto-merge" "$GH_LOG/calls" "pr merge 7 --repo o/r --auto --squash
 pr_json; approve a-not IDENTICAL=false && rc=0 || rc=$?
 is "not identical: status" "$rc/$(val a-not status)" 0/skipped
 is "not identical: GitHub not called" "$(wc -l <"$GH_LOG/calls" | tr -d ' ')" 0
+
+pr_json; approve a-low IDENTICAL=false RESULT=resolved VERIFIED=true TIER=low && rc=0 || rc=$?
+is "resolved, checked, low risk: approved" "$rc/$(val a-low status)" 0/merging
+has "resolved: the review says why" "$GH_LOG/review.json" "low-risk files"
+for v in "RESULT=resolved VERIFIED=true TIER=medium" "RESULT=resolved VERIFIED=false TIER=low" "RESULT=conflict VERIFIED=true TIER=low" "RESULT=resolved VERIFIED=true TIER="; do
+  pr_json; approve a-nolow IDENTICAL=false $v && rc=0 || rc=$?
+  is "not approved ($v)" "$rc/$(val a-nolow status)/$(wc -l <"$GH_LOG/calls" | tr -d ' ')" 0/skipped/0
+done
+
+pr_json open production "" dev 3; approve a-manual AUTHOR= ORIGINAL=5 && rc=0 || rc=$?
+is "opened by hand, several commits, no author pinned: approved" "$rc/$(val a-manual status)" 0/merging
+has "by hand: the review names the original" "$GH_LOG/review.json" "(#5)"
 
 pr_json; approve a-dry DRY_RUN=true && rc=0 || rc=$?
 is "dry run: status" "$rc/$(val a-dry status)" 0/dry-run

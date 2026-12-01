@@ -28,7 +28,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install pytest
-      - run: python -m pytest -q merge-decision
+      - run: python -m pytest -q merge-decision cherry-pick-pr
 
   cherry-pick:
     name: Cherry-pick and approve scripts
