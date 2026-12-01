@@ -1,0 +1,63 @@
+name: 'Approve an identical cherry-pick'
+description: 'Approves a cherry-pick PR that is the same patch as the PR it was picked from, and sets it to merge when its checks pass'
+author: 'Tilda Bio'
+
+# Runs in the workflow run that opened the cherry-pick PR, on cherry-pick-pr's outputs: it never acts on a PR found
+# by name or label. No model is involved. The token must belong to a different identity than the one that opened the
+# PR (GitHub refuses an author's own approval), e.g. a GitHub App used for nothing but this.
+
+inputs:
+  github-token:
+    description: 'Token of the approving identity (not the one that opened the cherry-pick PR)'
+    required: true
+  pr-number:
+    description: 'cherry-pick-pr output pr-number'
+    required: true
+  head-sha:
+    description: 'cherry-pick-pr output head-sha'
+    required: true
+  identical:
+    description: 'cherry-pick-pr output identical; anything but true leaves the PR for a person'
+    required: true
+  target-branch:
+    description: 'Branch the cherry-pick PR must be going into'
+    required: true
+  author:
+    description: 'Login that must have opened the cherry-pick PR (e.g. tilda-gitbot[bot]). Empty: not checked.'
+    required: false
+    default: ''
+  merge-method:
+    description: 'squash, merge or rebase; empty approves without enabling auto-merge'
+    required: false
+    default: 'squash'
+  dry-run:
+    description: 'true: run every check and say what would happen, approve nothing'
+    required: false
+    default: 'false'
+  repository:
+    description: 'owner/repo'
+    required: false
+    default: ${{ github.repository }}
+
+outputs:
+  status:
+    description: 'skipped (not identical), dry-run, approved (auto-merge not enabled) or merging'
+    value: ${{ steps.approve.outputs.status }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Approve
+      id: approve
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        REPO: ${{ inputs.repository }}
+        PR: ${{ inputs.pr-number }}
+        HEAD_SHA: ${{ inputs.head-sha }}
+        IDENTICAL: ${{ inputs.identical }}
+        TARGET: ${{ inputs.target-branch }}
+        AUTHOR: ${{ inputs.author }}
+        METHOD: ${{ inputs.merge-method }}
+        DRY_RUN: ${{ inputs.dry-run }}
+      run: '"$GITHUB_ACTION_PATH/approve.sh"'

@@ -23,7 +23,7 @@ dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/cherry-pick.XXXXXX")
 trap 'rm -rf "$dir" "$dir.paths"' EXIT
 git init -q "$dir"
 cd "$dir"
-git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
+git remote add origin "${ORIGIN_URL:-https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git}"
 # As the old action did: user.name is the author's name and user.email the committer's email (the cherry-pick
 # keeps the original commit's author, so this names the committer). In this repository, not ~/.gitconfig,
 # which other jobs on a self-hosted runner share.
@@ -47,7 +47,26 @@ git -c core.quotePath=false diff --name-only --no-renames "${SHA}^1" "$SHA" |
   sed -e 's/[][*?\\]/\\&/g' -e 's|^|/|' >"$dir.paths"
 git sparse-checkout set --no-cone --stdin <"$dir.paths"
 git checkout -q -b "$branch" "origin/${TARGET}"
-git cherry-pick -m 1 --strategy=recursive --strategy-option=theirs "$SHA"
+# A plain pick first, only to learn whether the change applies as it was written. A conflict is still resolved
+# as before (the source side wins), but is now named on the pull request instead of passing unseen.
+result=clean
+conflicts=""
+if ! git cherry-pick -m 1 "$SHA"; then
+  result=conflict
+  conflicts=$(git -c core.quotePath=false diff --name-only --diff-filter=U)
+  git cherry-pick --abort 2>/dev/null || git reset -q --hard "origin/${TARGET}"
+  git cherry-pick -m 1 --strategy=recursive --strategy-option=theirs "$SHA"
+fi
+# Identical: the picked commit is the same patch as the merged PR, context lines included (line numbers and
+# whitespace aside). A clean pick whose surroundings differ on the target is not identical.
+patch_id() { git diff --no-renames --binary "$1" "$2" | git patch-id --stable | cut -d' ' -f1; }
+identical=false
+if [[ $result == clean ]]; then
+  want=$(patch_id "${SHA}^1" "$SHA")
+  [[ -n $want && $want == "$(patch_id "origin/${TARGET}" HEAD)" ]] && identical=true
+fi
+head_sha=$(git rev-parse HEAD)
+echo "result=${result} identical=${identical}"
 if [[ ${FORCE:-} == true ]]; then
   git push -q -u origin "$branch" --force
 else
@@ -62,6 +81,14 @@ if [[ -n ${BODY:-} ]]; then
 else
   body=${PR_BODY:-}
 fi
+if [[ $identical == true ]]; then
+  note="Cherry-pick of #${PR_NUMBER} (${SHA}) onto \`${TARGET}\`: identical to the original change."
+elif [[ $result == clean ]]; then
+  note="Cherry-pick of #${PR_NUMBER} (${SHA}) onto \`${TARGET}\`: applied without conflict, but the surrounding code differs on \`${TARGET}\`. Review the diff."
+else
+  note="Cherry-pick of #${PR_NUMBER} (${SHA}) onto \`${TARGET}\`: **conflicts**, resolved by taking the incoming side. Check that nothing \`${TARGET}\` needs was overwritten${conflicts:+ in:$'\n'$(sed 's/.*/- `&`/' <<<"$conflicts")}."
+fi
+body="${body:+$body$'\n\n'}${note}"
 pr=$(jq -n --arg head "$branch" --arg base "$TARGET" --arg title "$title" --arg body "$body" \
        '{head: $head, base: $base, title: $title} + (if $body == "" then {} else {body: $body} end)' |
      gh api "repos/${REPO}/pulls" --input - --jq '[.number, .html_url] | @tsv')
@@ -72,7 +99,9 @@ echo "opened ${url}"
 # The labels asked for, plus the merged PR's own (but not one named after the target branch).
 labels=$(jq -cn --arg asked "${LABELS:-}" --argjson inherited "${PR_LABELS:-[]}" --arg target "$TARGET" '
   [($asked | split("[\n,]+"; null)[] | gsub("^\\s+|\\s+$"; "") | select(. != "")),
-   ($inherited[] | select(. != $target))]')
+   ($inherited[] | select(. != $target and (startswith("cherry-pick-") | not)))]')
+[[ $identical == true ]] && labels=$(jq -c '. + ["cherry-pick-identical"]' <<<"$labels")
+[[ $result == conflict ]] && labels=$(jq -c '. + ["cherry-pick-conflict"]' <<<"$labels")
 if [[ $labels != "[]" ]]; then
   jq -n --argjson labels "$labels" '{labels: $labels}' |
     gh api "repos/${REPO}/issues/${number}/labels" --input - --silent
@@ -82,4 +111,7 @@ echo "::endgroup::"
 {
   echo "number=${number}"
   echo "html_url=${url}"
+  echo "head_sha=${head_sha}"
+  echo "result=${result}"
+  echo "identical=${identical}"
 } >>"${GITHUB_OUTPUT:-/dev/null}"

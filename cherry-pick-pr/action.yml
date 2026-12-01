@@ -63,6 +63,21 @@ outputs:
   cherry-pick-status:
     description: 'Status of the cherry-pick operation (success/skipped/failed)'
     value: ${{ steps.set-status.outputs.status }}
+  pr-number:
+    description: 'Number of the cherry-pick pull request'
+    value: ${{ steps.cherry-pick.outputs.number }}
+  pr-url:
+    description: 'URL of the cherry-pick pull request'
+    value: ${{ steps.cherry-pick.outputs.html_url }}
+  head-sha:
+    description: 'The cherry-pick commit that was pushed'
+    value: ${{ steps.cherry-pick.outputs.head_sha }}
+  result:
+    description: 'clean (applied as written) or conflict (resolved by taking the source side)'
+    value: ${{ steps.cherry-pick.outputs.result }}
+  identical:
+    description: 'true when the picked commit is the same patch as the merged PR (see cherry-pick-approve)'
+    value: ${{ steps.cherry-pick.outputs.identical }}
 
 runs:
   using: 'composite'

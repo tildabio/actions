@@ -79,6 +79,10 @@ jobs:
 |--------|-------------|
 | `should-cherry-pick` | Whether the cherry-pick should proceed (`true`/`false`) |
 | `cherry-pick-status` | Status of the operation (`success`/`skipped`/`failed`) |
+| `pr-number`, `pr-url` | The cherry-pick pull request |
+| `head-sha` | The cherry-pick commit that was pushed |
+| `result` | `clean` (applied as written) or `conflict` (resolved by taking the source side) |
+| `identical` | `true` when the picked commit is the same patch as the merged PR |
 
 ## How It Works
 
@@ -90,7 +94,59 @@ jobs:
 
 2. **Cherry Pick**: If approved, creates a new PR with the changes cherry-picked to the target branch
 
-3. **Auto-merge**: Applies configurable labels (e.g., `automerge`) for automatic merging
+3. **Classify**: the pull request says how the pick went, in its description and with a label:
+
+   | Outcome | Meaning | Label |
+   |---------|---------|-------|
+   | identical | Same patch as the merged PR, context lines included (`git patch-id`) | `cherry-pick-identical` |
+   | clean | Applied without conflict, but the surrounding code differs on the target | none |
+   | conflict | Conflicting hunks took the source side; the description lists the files | `cherry-pick-conflict` |
+
+4. **Approve** (optional): [`cherry-pick-approve`](../cherry-pick-approve) approves an identical pick and sets it to
+   merge when its checks pass. The `automerge` label on its own merges nothing.
+
+## Approving identical cherry-picks
+
+A second job, in the same workflow run, with a different identity than the one that opened the PR:
+
+```yaml
+jobs:
+  cherry-pick:
+    outputs:
+      pr-number: ${{ steps.cherry-pick.outputs.pr-number }}
+      head-sha: ${{ steps.cherry-pick.outputs.head-sha }}
+      identical: ${{ steps.cherry-pick.outputs.identical }}
+    steps:
+      # ... mint the cherry-pick token, then:
+      - id: cherry-pick
+        uses: tildabio/actions/cherry-pick-pr@main
+        # ...
+
+  approve:
+    needs: cherry-pick
+    if: needs.cherry-pick.outputs.identical == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - id: review-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.TILDA_CODEREVIEW_APP_ID }}
+          private-key: ${{ secrets.TILDA_CODEREVIEW_PRIVATE_KEY }}
+      - uses: tildabio/actions/cherry-pick-approve@main
+        with:
+          github-token: ${{ steps.review-token.outputs.token }}
+          pr-number: ${{ needs.cherry-pick.outputs.pr-number }}
+          head-sha: ${{ needs.cherry-pick.outputs.head-sha }}
+          identical: ${{ needs.cherry-pick.outputs.identical }}
+          target-branch: production
+          author: 'tilda-gitbot[bot]'
+          dry-run: ${{ vars.CHERRY_PICK_AUTO_APPROVE != 'true' }}
+```
+
+It re-reads the PR before approving and refuses if it is not open, not into `target-branch`, not at `head-sha`, not
+a single commit, or not opened by `author`. The approval is pinned to `head-sha`. The repository needs "Allow
+auto-merge" on, and its branch rules must accept the approving identity's review; otherwise the PR stays approved
+and waits for a person. Tests: `bash cherry-pick-pr/test.sh`.
 
 ## PR Body Format
 

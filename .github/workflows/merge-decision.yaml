@@ -12,6 +12,7 @@ on:
       - 'merge-decision/**'
       - 'validate-merge-decision/**'
       - 'cherry-pick-pr/**'
+      - 'cherry-pick-approve/**'
       - '.github/workflows/merge-decision.yaml'
 
 permissions:
@@ -28,6 +29,13 @@ jobs:
           python-version: '3.12'
       - run: pip install pytest
       - run: python -m pytest -q merge-decision
+
+  cherry-pick:
+    name: Cherry-pick and approve scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash cherry-pick-pr/test.sh
 
   action:
     name: The check, run for real
