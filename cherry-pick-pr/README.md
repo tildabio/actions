@@ -162,8 +162,8 @@ jobs:
       - id: review-token
         uses: actions/create-github-app-token@v3
         with:
-          app-id: ${{ secrets.TILDA_CODEREVIEW_APP_ID }}
-          private-key: ${{ secrets.TILDA_CODEREVIEW_PRIVATE_KEY }}
+          app-id: ${{ secrets.TILDA_APPROVER_APP_ID }}
+          private-key: ${{ secrets.TILDA_APPROVER_PRIVATE_KEY }}
       - uses: tildabio/actions/cherry-pick-approve@main
         with:
           github-token: ${{ steps.review-token.outputs.token }}
