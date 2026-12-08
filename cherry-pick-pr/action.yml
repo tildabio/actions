@@ -51,6 +51,25 @@ inputs:
       standing in for production, say). Defaults to target-branch.
     required: false
     default: ''
+  resolve-conflicts:
+    description: >-
+      true: a content conflict is resolved by a model (resolve.py: one call to resolve, one to check, only the
+      conflicting lines are written). Anything it will not vouch for falls back to the source side winning, as without
+      this input. Needs anthropic-api-key.
+    required: false
+    default: 'false'
+  anthropic-api-key:
+    description: 'API key (or gateway key) for resolve-conflicts'
+    required: false
+    default: ''
+  anthropic-base-url:
+    description: 'Base URL for resolve-conflicts when calls go through a gateway (e.g. LiteLLM); empty for the Claude API'
+    required: false
+    default: ''
+  risk-rules:
+    description: 'Path, on the target branch, of the JSON file that maps paths to risk tiers ({"low": [globs], "high": [globs]})'
+    required: false
+    default: '.github/cherry-pick-risk.json'
   decision-pattern:
     description: 'Legacy: a custom regex to match instead of the shared parser (merge-decision/decision.py). Leave empty.'
     required: false
@@ -63,6 +82,30 @@ outputs:
   cherry-pick-status:
     description: 'Status of the cherry-pick operation (success/skipped/failed)'
     value: ${{ steps.set-status.outputs.status }}
+  pr-number:
+    description: 'Number of the cherry-pick pull request'
+    value: ${{ steps.cherry-pick.outputs.number }}
+  pr-url:
+    description: 'URL of the cherry-pick pull request'
+    value: ${{ steps.cherry-pick.outputs.html_url }}
+  head-sha:
+    description: 'The cherry-pick commit that was pushed'
+    value: ${{ steps.cherry-pick.outputs.head_sha }}
+  result:
+    description: 'clean (applied as written), resolved (conflicts resolved and checked by a model) or conflict (the source side won)'
+    value: ${{ steps.cherry-pick.outputs.result }}
+  identical:
+    description: 'true when the picked commit is the same patch as the merged PR (see cherry-pick-approve)'
+    value: ${{ steps.cherry-pick.outputs.identical }}
+  tier:
+    description: 'Risk tier of the conflicted files (low, medium, high) when resolve-conflicts ran'
+    value: ${{ steps.cherry-pick.outputs.tier }}
+  verified:
+    description: 'true when a resolution passed its second-pass check'
+    value: ${{ steps.cherry-pick.outputs.verified }}
+  cost-usd:
+    description: 'Model spend of resolve-conflicts for this pick'
+    value: ${{ steps.cherry-pick.outputs.cost_usd }}
 
 runs:
   using: 'composite'
@@ -95,6 +138,17 @@ runs:
 
     # Only the merge commit (with its parents) and the target's tip are fetched; see cherry-pick.sh. This was a
     # full-history checkout plus carloscastrojumo/github-cherry-pick-action, which fetched every branch.
+    # Its own virtualenv: the self-hosted runners are shared, persistent machines.
+    - name: Set up the conflict resolver
+      if: steps.check-decision.outputs.should_merge == 'true' && inputs.resolve-conflicts == 'true' && inputs.anthropic-api-key != ''
+      id: resolver
+      shell: bash
+      run: |
+        venv="${RUNNER_TEMP:-/tmp}/cherry-pick-resolver"
+        [ -x "$venv/bin/python" ] || python3 -m venv "$venv"
+        "$venv/bin/pip" install -q --disable-pip-version-check 'anthropic>=2.15,<3' && echo "python=$venv/bin/python" >> "$GITHUB_OUTPUT" ||
+          echo "::warning::could not install the anthropic SDK; conflicts will not be resolved by the model"
+
     - name: Cherry pick to target branch
       if: steps.check-decision.outputs.should_merge == 'true'
       id: cherry-pick
@@ -113,6 +167,11 @@ runs:
         PR_TITLE: ${{ github.event.pull_request.title }}
         PR_BODY: ${{ github.event.pull_request.body }}
         PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        RESOLVE: ${{ steps.resolver.outputs.python != '' }}
+        PYTHON: ${{ steps.resolver.outputs.python }}
+        ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
+        ANTHROPIC_BASE_URL: ${{ inputs.anthropic-base-url }}
+        RISK_RULES: ${{ inputs.risk-rules }}
       run: '"$GITHUB_ACTION_PATH/cherry-pick.sh"'
 
     - name: Set output status
